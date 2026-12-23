@@ -34,7 +34,6 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtimehost"
 )
@@ -76,15 +75,6 @@ func normLang(s string) string {
 		return v
 	}
 	return s
-}
-
-type runtimeServer struct {
-	pluginv1.UnimplementedRuntimeServer
-	manifest *pluginv1.PluginManifest
-}
-
-func (s *runtimeServer) GetManifest(context.Context, *pluginv1.GetManifestRequest) (*pluginv1.GetManifestResponse, error) {
-	return &pluginv1.GetManifestResponse{Manifest: s.manifest}, nil
 }
 
 type scheduledTaskServer struct {
@@ -318,23 +308,15 @@ func uploadTrack(ctx context.Context, client *http.Client, cfg *config, siloBase
 }
 
 func main() {
-	// LoadWithChecksum stamps the manifest checksum with this binary's
-	// sha256 at startup, so the __CHECKSUM__ placeholder in manifest.json
-	// never needs a precomputed value.
-	manifest, err := publicmanifest.LoadWithChecksum(manifestJSON, "")
-	if err != nil {
-		panic(err)
-	}
-	// Local sanity check: `./plugin manifest` prints the manifest.
-	if len(os.Args) > 1 && os.Args[1] == "manifest" {
-		os.Stdout.Write(manifestJSON)
-		return
-	}
-
-	manifestVersion := manifest.GetVersion()
-	sdkruntime.ServeManifestWithOptions(manifestJSON, manifestVersion,
+	// ServeManifestWithOptions loads the embedded manifest itself (stamping
+	// Checksum with this binary's sha256), installs the default Runtime
+	// server that answers GetManifest — including the `manifest` subcommand
+	// the host runs during upload inspection — and serves our capability
+	// servers. Do not shadow the `manifest` subcommand here: printing the
+	// raw embedded JSON would report the __CHECKSUM__ placeholder instead of
+	// the binary's real hash and make the host reject the upload.
+	sdkruntime.ServeManifestWithOptions(manifestJSON, "",
 		sdkruntime.CapabilityServers{
-			Runtime:       &runtimeServer{manifest: manifest},
 			ScheduledTask: &scheduledTaskServer{},
 		},
 		sdkruntime.WithConfigure(func(_ context.Context, entries []*pluginv1.ConfigEntry) error {
