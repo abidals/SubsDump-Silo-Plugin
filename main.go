@@ -82,18 +82,24 @@ type scheduledTaskServer struct {
 }
 
 func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledTaskRequest) (*pluginv1.RunScheduledTaskResponse, error) {
+	debugf("Run: start")
 	cfg := activeConfig.Load()
 	if cfg == nil {
+		debugf("Run: no active config")
 		return nil, errors.New("plugin is not configured: set SubsDump base URL and Silo API key in the plugin settings")
 	}
+	debugf("Run: config loaded base=%s langs=%v max=%d", cfg.subsdumpBaseURL, cfg.languages, cfg.maxUploads)
 	hostClient := sdkruntime.Host()
 	if hostClient == nil {
+		debugf("Run: host broker not bound")
 		return nil, errors.New("host broker not bound yet; try running the task again")
 	}
 	host, err := hostClient.GetHostInfo(ctx)
 	if err != nil {
+		debugf("Run: GetHostInfo failed: %v", err)
 		return nil, fmt.Errorf("host info: %w", err)
 	}
+	debugf("Run: host info internal=%s public=%s", host.InternalBaseURL, host.PublicBaseURL)
 	base := host.InternalBaseURL
 	if base == "" {
 		base = host.PublicBaseURL
@@ -112,8 +118,10 @@ func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledT
 			MediaTypes: []string{"movie", "episode"},
 		})
 		if err != nil {
+			debugf("Run: ListLibraryMedia failed: %v", err)
 			return out(&stats, fmt.Errorf("list library media: %w", err))
 		}
+		debugf("Run: page listed items=%d total=%d hasNext=%v", len(media.Items), media.TotalCount, media.NextPageToken != "")
 		for i := range media.Items {
 			item := &media.Items[i]
 			stats.Scanned++
@@ -330,14 +338,22 @@ func main() {
 			ScheduledTask: &scheduledTaskServer{},
 		},
 		sdkruntime.WithConfigure(func(_ context.Context, entries []*pluginv1.ConfigEntry) error {
+			// Configure must succeed even with no entries (fresh install):
+			// returning an error here makes the host abandon the plugin
+			// start. Missing settings are reported by the task run instead.
 			cfg := &config{languages: []string{"english", "arabic"}, maxUploads: 20}
 			for _, entry := range entries {
 				if entry == nil {
 					continue
 				}
+				fields := entry.GetValue().GetFields()
+				keys := make([]string, 0, len(fields))
+				for k := range fields {
+					keys = append(keys, k)
+				}
+				debugf("Configure: entry key=%q fields=%v", entry.GetKey(), keys)
 				// The host delivers our single "settings" entry; tolerate a
 				// future host that keys entries per field.
-				fields := entry.GetValue().GetFields()
 				if entry.GetKey() != "settings" && fields["subsdump_base_url"] == nil {
 					continue
 				}
@@ -360,12 +376,31 @@ func main() {
 					}
 				}
 			}
-			if cfg.subsdumpBaseURL == "" || cfg.siloAPIKey == "" {
-				return errors.New("SubsDump base URL and Silo API key are required")
+			configured := cfg.subsdumpBaseURL != "" && cfg.siloAPIKey != ""
+			if configured {
+				activeConfig.Store(cfg)
+			} else {
+				activeConfig.Store(nil)
 			}
-			activeConfig.Store(cfg)
+			debugf("Configure: done entries=%d configured=%v", len(entries), configured)
 			return nil
 		}))
+}
+
+// debugLog is a best-effort append-only trace for diagnosing runs; the host
+// surfaces no plugin stderr, so the plugin writes its own trace next to the
+// media server's temp dir. Failures are ignored.
+const debugLogPath = "/tmp/subsdump-subtitle-sync.log"
+
+func debugf(format string, args ...any) {
+	line := time.Now().UTC().Format(time.RFC3339) + " " + fmt.Sprintf(format, args...) + "\n"
+	f, err := os.OpenFile(debugLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line)
+	_, _ = os.Stderr.WriteString(line)
 }
 
 // fieldString reads a config value that may arrive as a JSON string or a
