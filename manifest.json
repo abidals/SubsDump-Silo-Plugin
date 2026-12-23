@@ -1,0 +1,72 @@
+{
+  "plugin_id": "subsdump.subtitle-sync",
+  "version": "0.1.0",
+  "checksum": "__CHECKSUM__",
+  "silo_api_version": "v1",
+  "supported_platforms": [
+    { "os": "linux", "arch": "amd64" },
+    { "os": "linux", "arch": "arm64" },
+    { "os": "darwin", "arch": "arm64" }
+  ],
+  "capabilities": [
+    {
+      "type": "scheduled_task.v1",
+      "id": "subsdump_sync",
+      "display_name": "SubsDump subtitle sync",
+      "description": "Fetches missing subtitles from a SubsDump archive and stores them as Silo subtitle tracks.",
+      "scheduled_task": {
+        "default_trigger": { "type": "interval", "interval_ms": 21600000 }
+      }
+    }
+  ],
+  "presentation": {
+    "display_name": "SubsDump Subtitle Sync",
+    "summary": "Fills missing subtitle languages from your SubsDump archive and stores them as Silo subtitle tracks.",
+    "description_markdown": "SubsDump Subtitle Sync walks your Silo libraries on a schedule, finds media files that are missing a configured subtitle language, searches your **SubsDump** instance for a matching subtitle, and uploads it through Silo's subtitle API as a stored track shared with every viewer.\n\nNo subtitle files are written next to your media; the tracks live in Silo's database and benefit from Silo's playback-time syncing.\n\nYou need:\n\n- a running **SubsDump** instance (its internal entrance URL works in-cluster),\n- a Silo API key (`sa_...`) allowed to read and upload subtitles."
+  },
+  "global_config_schema": [
+    {
+      "key": "settings",
+      "title": "SubsDump sync settings",
+      "description": "Where to fetch subtitles from and what to sync.",
+      "json_schema": "{\"type\":\"object\",\"required\":[\"subsdump_base_url\",\"silo_api_key\"],\"properties\":{\"subsdump_base_url\":{\"type\":\"string\",\"minLength\":8},\"silo_api_key\":{\"type\":\"string\",\"minLength\":8},\"languages\":{\"type\":\"string\"},\"max_uploads_per_run\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5000}}}",
+      "required": true,
+      "admin_form": {
+        "fields": [
+          {
+            "key": "subsdump_base_url",
+            "label": "SubsDump base URL",
+            "description": "Base URL of your SubsDump instance, no trailing slash. In-cluster, the internal entrance URL works.",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "required": true,
+            "placeholder": "https://subsdump-internal.your-domain"
+          },
+          {
+            "key": "silo_api_key",
+            "label": "Silo API key",
+            "description": "Silo API key (sa_...) allowed to read subtitles per media file and upload subtitle tracks. Create one in Silo: Admin > API keys.",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "required": true,
+            "secret": true
+          },
+          {
+            "key": "languages",
+            "label": "Languages (comma-separated)",
+            "description": "Language names or codes to keep synced, e.g. english,arabic or en,ar.",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "required": false,
+            "default_value": "english,arabic"
+          },
+          {
+            "key": "max_uploads_per_run",
+            "label": "Max uploads per run",
+            "description": "Safety cap on subtitle uploads per scheduled run; raise it for a first sweep of a large library.",
+            "control": "ADMIN_FORM_CONTROL_NUMBER",
+            "required": false,
+            "default_value": 20
+          }
+        ]
+      }
+    }
+  ]
+}
