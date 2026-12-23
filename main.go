@@ -35,7 +35,6 @@ import (
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
-	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtimehost"
 )
 
 //go:embed manifest.json
@@ -110,35 +109,96 @@ func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledT
 
 	client := &http.Client{Timeout: 120 * time.Second}
 	stats := runStats{Languages: len(cfg.languages)}
-	token := ""
-	for scanned := 0; scanned < 5000 && stats.Uploaded < cfg.maxUploads; scanned++ {
-		media, err := sdkruntime.Host().ListLibraryMedia(ctx, runtimehost.ListLibraryMediaRequest{
-			PageSize:   200,
-			PageToken:  token,
-			MediaTypes: []string{"movie", "episode"},
-		})
-		if err != nil {
-			debugf("Run: ListLibraryMedia failed: %v", err)
-			return out(&stats, fmt.Errorf("list library media: %w", err))
-		}
-		debugf("Run: page listed items=%d total=%d hasNext=%v", len(media.Items), media.TotalCount, media.NextPageToken != "")
-		for i := range media.Items {
-			item := &media.Items[i]
-			stats.Scanned++
-			if err := syncItem(ctx, client, cfg, base, item, &stats); err != nil {
-				stats.Errors++
-				fmt.Fprintf(os.Stderr, "subsdump-sync: %s: %v\n", item.MediaID, err)
+
+	// The running server may not implement the RuntimeHost.ListLibraryMedia
+	// RPC (it answers Unimplemented), so enumerate through the HTTP catalog
+	// API instead, which the configured API key can read.
+scan:
+	for _, mediaType := range []string{"movie", "episode"} {
+		cursor := ""
+		for page := 0; page < 200; page++ {
+			items, next, err := listCatalog(ctx, client, cfg, base, mediaType, cursor)
+			if err != nil {
+				debugf("Run: catalog list failed type=%s: %v", mediaType, err)
+				return out(&stats, fmt.Errorf("list catalog (%s): %w", mediaType, err))
 			}
-			if stats.Uploaded >= cfg.maxUploads {
+			debugf("Run: catalog type=%s page=%d items=%d hasNext=%v", mediaType, page, len(items), next != "")
+			for i := range items {
+				item := &items[i]
+				searchTitle := item.Title
+				if item.Type == "episode" && item.SeriesTitle != "" {
+					searchTitle = item.SeriesTitle
+				}
+				for _, v := range item.Versions {
+					if v.FileID == "" {
+						continue
+					}
+					stats.Scanned++
+					if err := syncFile(ctx, client, cfg, base, v.FileID, searchTitle, item.ImdbID, &stats); err != nil {
+						stats.Errors++
+						debugf("Run: sync %s failed: %v", v.FileID, err)
+					}
+					if stats.Uploaded >= cfg.maxUploads {
+						break scan
+					}
+				}
+			}
+			cursor = next
+			if cursor == "" {
 				break
 			}
 		}
-		token = media.NextPageToken
-		if token == "" {
-			break
-		}
 	}
 	return out(&stats, nil)
+}
+
+// catalogItem mirrors the fields of GET /api/v2/admin/catalog/items this
+// plugin needs; unknown fields are ignored.
+type catalogItem struct {
+	Type        string `json:"type"`
+	Title       string `json:"title"`
+	SeriesTitle string `json:"series_title"`
+	Year        int    `json:"year"`
+	ImdbID      string `json:"imdb_id"`
+	Versions    []struct {
+		FileID string `json:"file_id"`
+	} `json:"versions"`
+}
+
+func listCatalog(ctx context.Context, client *http.Client, cfg *config, siloBase, mediaType, cursor string) ([]catalogItem, string, error) {
+	q := url.Values{}
+	q.Set("type", mediaType)
+	q.Set("limit", "200")
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+		siloBase+"/api/v2/admin/catalog/items?"+q.Encode(), nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.siloAPIKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		return nil, "", fmt.Errorf("%s %s", resp.Status, msg)
+	}
+	var payload struct {
+		Items []catalogItem `json:"items"`
+		Page  struct {
+			NextCursor string `json:"next_cursor"`
+			HasMore    bool   `json:"has_more"`
+		} `json:"page"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if payload.Page.HasMore {
+		next = payload.Page.NextCursor
+	}
+	return payload.Items, next, nil
 }
 
 type runStats struct {
@@ -162,8 +222,8 @@ func out(stats *runStats, err error) (*pluginv1.RunScheduledTaskResponse, error)
 	return &pluginv1.RunScheduledTaskResponse{Output: s}, nil
 }
 
-func syncItem(ctx context.Context, client *http.Client, cfg *config, siloBase string, item *runtimehost.CatalogMediaItem, stats *runStats) error {
-	stored, err := storedLanguages(ctx, client, cfg, siloBase, item.MediaID)
+func syncFile(ctx context.Context, client *http.Client, cfg *config, siloBase, fileID, title, imdbID string, stats *runStats) error {
+	stored, err := storedLanguages(ctx, client, cfg, siloBase, fileID)
 	if err != nil {
 		return fmt.Errorf("stored subtitles: %w", err)
 	}
@@ -174,7 +234,7 @@ func syncItem(ctx context.Context, client *http.Client, cfg *config, siloBase st
 		if stats.Uploaded >= cfg.maxUploads {
 			return nil
 		}
-		id, release, err := searchSubsDump(ctx, client, cfg, item, target)
+		id, release, err := searchSubsDump(ctx, client, cfg, title, imdbID, target)
 		if err != nil {
 			return fmt.Errorf("search %s: %w", target, err)
 		}
@@ -186,10 +246,11 @@ func syncItem(ctx context.Context, client *http.Client, cfg *config, siloBase st
 		if err != nil {
 			return fmt.Errorf("fetch %d: %w", id, err)
 		}
-		if err := uploadTrack(ctx, client, cfg, siloBase, item.MediaID, target, release, body); err != nil {
+		if err := uploadTrack(ctx, client, cfg, siloBase, fileID, target, release, body); err != nil {
 			return fmt.Errorf("upload %d: %w", id, err)
 		}
 		stats.Uploaded++
+		debugf("Run: uploaded sub id=%d lang=%s file=%s title=%q", id, target, fileID, title)
 	}
 	return nil
 }
@@ -242,13 +303,13 @@ type subsDumpResult struct {
 	Releases []string `json:"releases"`
 }
 
-func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, item *runtimehost.CatalogMediaItem, language string) (int, string, error) {
+func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, title, imdbID, language string) (int, string, error) {
 	q := url.Values{}
-	q.Set("title", item.Title)
+	q.Set("title", title)
 	q.Set("language", normLang(language))
 	q.Set("per_page", "10")
-	if strings.Contains(strings.ToLower(item.ExternalProvider), "imdb") && item.ExternalID != "" {
-		q.Set("imdb_id", item.ExternalID)
+	if imdbID != "" {
+		q.Set("imdb_id", imdbID)
 	}
 	endpoint := cfg.subsdumpBaseURL + "/api/v1/subtitles?" + q.Encode()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
