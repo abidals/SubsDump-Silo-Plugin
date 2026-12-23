@@ -86,7 +86,11 @@ func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledT
 	if cfg == nil {
 		return nil, errors.New("plugin is not configured: set SubsDump base URL and Silo API key in the plugin settings")
 	}
-	host, err := sdkruntime.Host().GetHostInfo(ctx)
+	hostClient := sdkruntime.Host()
+	if hostClient == nil {
+		return nil, errors.New("host broker not bound yet; try running the task again")
+	}
+	host, err := hostClient.GetHostInfo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("host info: %w", err)
 	}
@@ -222,10 +226,12 @@ func storedLanguages(ctx context.Context, client *http.Client, cfg *config, silo
 }
 
 type subsDumpResult struct {
-	ID               int    `json:"id"`
-	ArchiveAvailable bool   `json:"archive_available"`
-	SubsceneLink     string `json:"subscene_link"`
-	FileLink         string `json:"fileLink"`
+	ID int `json:"id"`
+	// archive is nested: {"archive": {"available": true, "format": "zip"}}
+	Archive struct {
+		Available bool `json:"available"`
+	} `json:"archive"`
+	Releases []string `json:"releases"`
 }
 
 func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, item *runtimehost.CatalogMediaItem, language string) (int, string, error) {
@@ -253,8 +259,12 @@ func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, item 
 		return 0, "", err
 	}
 	for _, r := range payload.Subtitles {
-		if r.ArchiveAvailable {
-			return r.ID, r.FileLink, nil
+		if r.Archive.Available {
+			release := ""
+			if len(r.Releases) > 0 {
+				release = r.Releases[0]
+			}
+			return r.ID, release, nil
 		}
 	}
 	return 0, "", nil
@@ -322,10 +332,15 @@ func main() {
 		sdkruntime.WithConfigure(func(_ context.Context, entries []*pluginv1.ConfigEntry) error {
 			cfg := &config{languages: []string{"english", "arabic"}, maxUploads: 20}
 			for _, entry := range entries {
-				if entry.GetKey() != "settings" {
+				if entry == nil {
 					continue
 				}
+				// The host delivers our single "settings" entry; tolerate a
+				// future host that keys entries per field.
 				fields := entry.GetValue().GetFields()
+				if entry.GetKey() != "settings" && fields["subsdump_base_url"] == nil {
+					continue
+				}
 				cfg.subsdumpBaseURL = strings.TrimRight(fieldString(fields["subsdump_base_url"]), "/")
 				cfg.siloAPIKey = fieldString(fields["silo_api_key"])
 				if raw := fieldString(fields["languages"]); raw != "" {
