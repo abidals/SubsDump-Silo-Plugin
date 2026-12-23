@@ -76,6 +76,68 @@ func normLang(s string) string {
 	return s
 }
 
+// api is a throttled HTTP client: a minimum gap between requests keeps the
+// Silo API rate limiter calm, and 429 answers are retried after the
+// server-provided Retry-After delay.
+type api struct {
+	client    *http.Client
+	apiKey    string
+	minGap    time.Duration
+	lastReqAt time.Time
+}
+
+func (a *api) request(ctx context.Context, method, endpoint, contentType string, body func() io.Reader) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		if gap := a.minGap - time.Since(a.lastReqAt); gap > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(gap):
+			}
+		}
+		var rdr io.Reader
+		if body != nil {
+			rdr = body()
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, rdr)
+		if err != nil {
+			return nil, err
+		}
+		if a.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+a.apiKey)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := a.client.Do(req)
+		a.lastReqAt = time.Now()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 6 {
+			delay := retryAfter(resp)
+			resp.Body.Close()
+			debugf("api: 429 on %s %s; retrying in %s (attempt %d)", method, endpoint, delay, attempt+1)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+			continue
+		}
+		return resp, nil
+	}
+}
+
+func retryAfter(resp *http.Response) time.Duration {
+	if v := resp.Header.Get("Retry-After"); v != "" {
+		if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs >= 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return 3 * time.Second
+}
+
 type scheduledTaskServer struct {
 	pluginv1.UnimplementedScheduledTaskServer
 }
@@ -98,7 +160,6 @@ func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledT
 		debugf("Run: GetHostInfo failed: %v", err)
 		return nil, fmt.Errorf("host info: %w", err)
 	}
-	debugf("Run: host info internal=%s public=%s", host.InternalBaseURL, host.PublicBaseURL)
 	base := host.InternalBaseURL
 	if base == "" {
 		base = host.PublicBaseURL
@@ -107,23 +168,62 @@ func (s *scheduledTaskServer) Run(ctx context.Context, _ *pluginv1.RunScheduledT
 		return nil, errors.New("host exposed no base URL")
 	}
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	// The host cancels a task run after roughly ten seconds, so one run only
+	// processes a slice of the library and the resume point is persisted;
+	// later runs continue where the previous one stopped.
+	start := time.Now()
+	budget := 7500 * time.Millisecond
+	outOfTime := func() bool { return time.Since(start) > budget }
+
+	silo := &api{client: &http.Client{Timeout: 60 * time.Second}, apiKey: cfg.siloAPIKey, minGap: 250 * time.Millisecond}
+	subs := &api{client: &http.Client{Timeout: 60 * time.Second}, minGap: 100 * time.Millisecond}
 	stats := runStats{Languages: len(cfg.languages)}
 
-	// The running server may not implement the RuntimeHost.ListLibraryMedia
-	// RPC (it answers Unimplemented), so enumerate through the HTTP catalog
-	// API instead, which the configured API key can read.
+	// One pass over every stored subtitle replaces a per-file query: the
+	// per-file endpoint rate-limits quickly on a full library sweep.
+	stored, err := storedSubtitleIndex(ctx, silo, base)
+	if err != nil {
+		debugf("Run: stored subtitle index failed: %v", err)
+		return out(&stats, fmt.Errorf("read stored subtitles: %w", err))
+	}
+	debugf("Run: stored index files=%d elapsed=%s", len(stored), time.Since(start).Round(time.Millisecond))
+
+	resume := loadState()
+	if resume != nil {
+		debugf("Run: resuming type=%s cursor=%t", resume.MediaType, resume.Cursor != "")
+	}
+
 scan:
 	for _, mediaType := range []string{"movie", "episode"} {
+		if resume != nil && resume.MediaType != mediaType {
+			continue // this run continues the stored sweep position only
+		}
 		cursor := ""
+		if resume != nil {
+			cursor = resume.Cursor
+		}
 		for page := 0; page < 200; page++ {
-			items, next, err := listCatalog(ctx, client, cfg, base, mediaType, cursor)
+			items, next, err := listCatalog(ctx, silo, base, mediaType, cursor)
 			if err != nil {
 				debugf("Run: catalog list failed type=%s: %v", mediaType, err)
+				saveState(&sweepState{MediaType: mediaType, Cursor: cursor})
 				return out(&stats, fmt.Errorf("list catalog (%s): %w", mediaType, err))
 			}
 			debugf("Run: catalog type=%s page=%d items=%d hasNext=%v", mediaType, page, len(items), next != "")
+			skip := 0
+			if resume != nil {
+				skip = resume.ItemIndex
+			}
+			resume = nil
 			for i := range items {
+				if i < skip {
+					continue
+				}
+				if outOfTime() || ctx.Err() != nil {
+					saveState(&sweepState{MediaType: mediaType, Cursor: cursor, ItemIndex: i})
+					debugf("Run: slice complete, resuming next run type=%s item=%d", mediaType, i)
+					return out(&stats, nil)
+				}
 				item := &items[i]
 				searchTitle := item.Title
 				if item.Type == "episode" && item.SeriesTitle != "" {
@@ -134,11 +234,12 @@ scan:
 						continue
 					}
 					stats.Scanned++
-					if err := syncFile(ctx, client, cfg, base, v.FileID, searchTitle, item.ImdbID, &stats); err != nil {
+					if err := syncFile(ctx, silo, subs, cfg, base, v.FileID, searchTitle, item.ImdbID, stored, &stats); err != nil {
 						stats.Errors++
 						debugf("Run: sync %s failed: %v", v.FileID, err)
 					}
 					if stats.Uploaded >= cfg.maxUploads {
+						saveState(&sweepState{MediaType: mediaType, Cursor: cursor})
 						break scan
 					}
 				}
@@ -149,7 +250,44 @@ scan:
 			}
 		}
 	}
+	// Both types finished: drop the resume point so the next run starts over.
+	saveState(nil)
+	debugf("Run: full sweep done scanned=%d uploaded=%d skipped=%d errors=%d elapsed=%s",
+		stats.Scanned, stats.Uploaded, stats.Skipped, stats.Errors, time.Since(start).Round(time.Millisecond))
 	return out(&stats, nil)
+}
+
+// sweepState is the persisted resume point of an interrupted library sweep.
+type sweepState struct {
+	MediaType string `json:"media_type"`
+	Cursor    string `json:"cursor"`
+	ItemIndex int    `json:"item_index"`
+}
+
+const statePath = "/tmp/subsdump-subtitle-sync-state.json"
+
+func loadState() *sweepState {
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return nil
+	}
+	var st sweepState
+	if json.Unmarshal(data, &st) != nil || st.MediaType == "" {
+		return nil
+	}
+	return &st
+}
+
+func saveState(st *sweepState) {
+	if st == nil {
+		_ = os.Remove(statePath)
+		return
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(statePath, data, 0o644)
 }
 
 // catalogItem mirrors the fields of GET /api/v2/admin/catalog/items this
@@ -165,17 +303,14 @@ type catalogItem struct {
 	} `json:"versions"`
 }
 
-func listCatalog(ctx context.Context, client *http.Client, cfg *config, siloBase, mediaType, cursor string) ([]catalogItem, string, error) {
+func listCatalog(ctx context.Context, a *api, siloBase, mediaType, cursor string) ([]catalogItem, string, error) {
 	q := url.Values{}
 	q.Set("type", mediaType)
 	q.Set("limit", "200")
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
-		siloBase+"/api/v2/admin/catalog/items?"+q.Encode(), nil)
-	req.Header.Set("Authorization", "Bearer "+cfg.siloAPIKey)
-	resp, err := client.Do(req)
+	resp, err := a.request(ctx, http.MethodGet, siloBase+"/api/v2/admin/catalog/items?"+q.Encode(), "", nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -201,6 +336,62 @@ func listCatalog(ctx context.Context, client *http.Client, cfg *config, siloBase
 	return payload.Items, next, nil
 }
 
+// storedSubtitleIndex maps media file id -> set of normalized languages that
+// already have a stored subtitle, read from one paginated pass of
+// GET /api/v2/admin/subtitles.
+func storedSubtitleIndex(ctx context.Context, a *api, siloBase string) (map[string]map[string]bool, error) {
+	index := map[string]map[string]bool{}
+	cursor := ""
+	for page := 0; page < 500; page++ {
+		q := url.Values{}
+		q.Set("limit", "200")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		resp, err := a.request(ctx, http.MethodGet, siloBase+"/api/v2/admin/subtitles?"+q.Encode(), "", nil)
+		if err != nil {
+			return nil, err
+		}
+		var payload struct {
+			Items []struct {
+				MediaFileID string `json:"media_file_id"`
+				Language    string `json:"language"`
+			} `json:"items"`
+			Page struct {
+				NextCursor string `json:"next_cursor"`
+				HasMore    bool   `json:"has_more"`
+			} `json:"page"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if resp.StatusCode/100 != 2 {
+			return nil, fmt.Errorf("list stored subtitles: %s", resp.Status)
+		}
+		for _, it := range payload.Items {
+			if it.MediaFileID == "" {
+				continue
+			}
+			langs := index[it.MediaFileID]
+			if langs == nil {
+				langs = map[string]bool{}
+				index[it.MediaFileID] = langs
+			}
+			langs[normLang(it.Language)] = true
+		}
+		if !payload.Page.HasMore {
+			break
+		}
+		cursor = payload.Page.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+	return index, nil
+}
+
 type runStats struct {
 	Scanned   int
 	Uploaded  int
@@ -222,76 +413,48 @@ func out(stats *runStats, err error) (*pluginv1.RunScheduledTaskResponse, error)
 	return &pluginv1.RunScheduledTaskResponse{Output: s}, nil
 }
 
-func syncFile(ctx context.Context, client *http.Client, cfg *config, siloBase, fileID, title, imdbID string, stats *runStats) error {
-	stored, err := storedLanguages(ctx, client, cfg, siloBase, fileID)
-	if err != nil {
-		return fmt.Errorf("stored subtitles: %w", err)
-	}
+func syncFile(ctx context.Context, silo, subs *api, cfg *config, siloBase, fileID, title, imdbID string, stored map[string]map[string]bool, stats *runStats) error {
+	have := stored[fileID]
 	for _, target := range cfg.languages {
-		if want := normLang(target); contains(stored, want) {
+		want := normLang(target)
+		if have[want] {
 			continue
 		}
 		if stats.Uploaded >= cfg.maxUploads {
 			return nil
 		}
-		id, release, err := searchSubsDump(ctx, client, cfg, title, imdbID, target)
+		id, release, err := searchSubsDump(ctx, subs, cfg, title, imdbID, target)
 		if err != nil {
-			return fmt.Errorf("search %s: %w", target, err)
+			stats.Errors++
+			debugf("Run: search %s %q failed: %v", target, title, err)
+			continue
 		}
 		if id == 0 {
 			stats.Skipped++
 			continue
 		}
-		body, err := fetchContent(ctx, client, cfg, id)
+		body, err := fetchContent(ctx, subs, cfg, id)
 		if err != nil {
-			return fmt.Errorf("fetch %d: %w", id, err)
+			// 422 and friends: this archive entry has no usable content;
+			// treat it as "nothing for this language" and move on.
+			stats.Skipped++
+			debugf("Run: content %d unavailable: %v", id, err)
+			continue
 		}
-		if err := uploadTrack(ctx, client, cfg, siloBase, fileID, target, release, body); err != nil {
-			return fmt.Errorf("upload %d: %w", id, err)
+		if err := uploadTrack(ctx, silo, cfg, siloBase, fileID, target, release, body); err != nil {
+			stats.Errors++
+			debugf("Run: upload %d failed: %v", id, err)
+			continue
 		}
 		stats.Uploaded++
+		if langs := stored[fileID]; langs != nil {
+			langs[want] = true // never re-upload within this run's sweep
+		} else {
+			stored[fileID] = map[string]bool{want: true}
+		}
 		debugf("Run: uploaded sub id=%d lang=%s file=%s title=%q", id, target, fileID, title)
 	}
 	return nil
-}
-
-func contains(list []string, v string) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
-
-func storedLanguages(ctx context.Context, client *http.Client, cfg *config, siloBase, mediaID string) ([]string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
-		siloBase+"/api/v2/subtitles/"+url.PathEscape(mediaID), nil)
-	req.Header.Set("Authorization", "Bearer "+cfg.siloAPIKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("GET subtitles: %s", resp.Status)
-	}
-	var payload struct {
-		Subtitles []struct {
-			Language string `json:"language"`
-		} `json:"subtitles"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	var langs []string
-	for _, s := range payload.Subtitles {
-		langs = append(langs, normLang(s.Language))
-	}
-	return langs, nil
 }
 
 type subsDumpResult struct {
@@ -303,7 +466,7 @@ type subsDumpResult struct {
 	Releases []string `json:"releases"`
 }
 
-func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, title, imdbID, language string) (int, string, error) {
+func searchSubsDump(ctx context.Context, a *api, cfg *config, title, imdbID, language string) (int, string, error) {
 	q := url.Values{}
 	q.Set("title", title)
 	q.Set("language", normLang(language))
@@ -311,9 +474,7 @@ func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, title
 	if imdbID != "" {
 		q.Set("imdb_id", imdbID)
 	}
-	endpoint := cfg.subsdumpBaseURL + "/api/v1/subtitles?" + q.Encode()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	resp, err := client.Do(req)
+	resp, err := a.request(ctx, http.MethodGet, cfg.subsdumpBaseURL+"/api/v1/subtitles?"+q.Encode(), "", nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -339,10 +500,9 @@ func searchSubsDump(ctx context.Context, client *http.Client, cfg *config, title
 	return 0, "", nil
 }
 
-func fetchContent(ctx context.Context, client *http.Client, cfg *config, id int) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("%s/api/v1/subtitles/%d/content", cfg.subsdumpBaseURL, id), nil)
-	resp, err := client.Do(req)
+func fetchContent(ctx context.Context, a *api, cfg *config, id int) ([]byte, error) {
+	resp, err := a.request(ctx, http.MethodGet,
+		fmt.Sprintf("%s/api/v1/subtitles/%d/content", cfg.subsdumpBaseURL, id), "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +513,9 @@ func fetchContent(ctx context.Context, client *http.Client, cfg *config, id int)
 	return io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 }
 
-func uploadTrack(ctx context.Context, client *http.Client, cfg *config, siloBase, mediaID, language, release string, body []byte) error {
+func uploadTrack(ctx context.Context, a *api, cfg *config, siloBase, mediaID, language, release string, body []byte) error {
+	// Build the multipart body once: the Content-Type header must carry the
+	// same boundary as the bytes, so retries replay the identical buffer.
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	_ = w.WriteField("media_file_id", mediaID)
@@ -361,7 +523,7 @@ func uploadTrack(ctx context.Context, client *http.Client, cfg *config, siloBase
 	if release != "" {
 		_ = w.WriteField("release_name", release)
 	}
-	part, err := w.CreateFormFile("file", "subtitle")
+	part, err := w.CreateFormFile("file", "subtitle.srt")
 	if err != nil {
 		return err
 	}
@@ -371,10 +533,11 @@ func uploadTrack(ctx context.Context, client *http.Client, cfg *config, siloBase
 	if err := w.Close(); err != nil {
 		return err
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, siloBase+"/api/v2/subtitles/upload", &buf)
-	req.Header.Set("Authorization", "Bearer "+cfg.siloAPIKey)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := client.Do(req)
+	contentType := w.FormDataContentType()
+	bodyBytes := buf.Bytes()
+
+	resp, err := a.request(ctx, http.MethodPost, siloBase+"/api/v2/subtitles/upload", contentType,
+		func() io.Reader { return bytes.NewReader(bodyBytes) })
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,6 @@
 {
   "plugin_id": "subsdump.subtitle-sync",
-  "version": "0.1.4",
+  "version": "0.1.7",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -15,7 +15,7 @@
       "display_name": "SubsDump subtitle sync",
       "description": "Fetches missing subtitles from a SubsDump archive and stores them as Silo subtitle tracks.",
       "scheduled_task": {
-        "default_trigger": { "type": "interval", "interval_ms": 21600000 }
+        "default_trigger": { "type": "interval", "interval_ms": 300000 }
       }
     }
   ],
